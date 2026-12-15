@@ -71,6 +71,10 @@
   ],
   "author": "Cheso",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cheso-ai-platform/dsh-cheso-translate.git"
+  },
   "publishConfig": {
     "access": "public"
   }

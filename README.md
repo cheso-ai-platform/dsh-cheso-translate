@@ -41,3 +41,9 @@ If the card shows that submission is unconfirmed, check Cheso for the job. If yo
 npm run typecheck
 npm test
 ```
+
+## Publish to npm
+
+In npm Trusted Publishing, select GitHub Actions. Set the organization to `cheso-ai-platform`, the repository to `dsh-cheso-translate`, and the workflow filename to `publish.yml`. Leave the environment name empty and enable **Allow npm publish**.
+
+Create and push a `v<version>` tag for an unpublished version on the commit you want to release. GitHub Actions uses the version from the tag to build, test, and publish the package. For example, `v0.1.1` publishes to `latest` and `v0.1.1-rc.0` publishes to `next`.
