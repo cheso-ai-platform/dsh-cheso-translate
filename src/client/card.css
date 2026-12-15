@@ -98,6 +98,7 @@
   height: 8px;
   flex: 0 0 8px;
   border-radius: 50%;
+  corner-shape: round;
   background: currentColor;
 }
 
