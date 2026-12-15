@@ -1,0 +1,77 @@
+{
+  "name": "dsh-cheso-translate",
+  "version": "0.1.0",
+  "description": "Translate PDF files, images, Markdown and HTML in DeepSeek Harness with Cheso",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "icon": "./assets/icon-512.png",
+  "files": [
+    "lib",
+    "assets",
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-tool"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.1"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.1 || >=0.2.2-rc.1 || >=0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.18",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.3"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "cheso",
+    "translation",
+    "pdf",
+    "image",
+    "html",
+    "markdown"
+  ],
+  "author": "Cheso",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
+}
