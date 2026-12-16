@@ -67,22 +67,19 @@
   font-size: 12px;
 }
 
-.dsh-cheso-translate-card .ct-file-icon {
-  --ct-file-color: var(--ct-accent);
+.dsh-cheso-translate-card .ct-credits {
   display: grid;
-  place-items: center;
-  flex: 0 0 36px;
-  height: 38px;
-  border-radius: 8px;
-  color: var(--ct-file-color);
-  background: color-mix(in srgb, var(--ct-file-color) 10%, transparent);
-  font-size: 9px;
-  font-weight: 750;
-  letter-spacing: 0.03em;
+  gap: 4px;
 }
 
-.dsh-cheso-translate-card .ct-file-icon[data-kind="pdf"] { --ct-file-color: #d44b4b; }
-.dsh-cheso-translate-card .ct-file-icon[data-kind="image"] { --ct-file-color: var(--ct-accent); }
+.dsh-cheso-translate-card .ct-top-up {
+  margin-inline-start: 8px;
+  color: var(--ct-accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  white-space: nowrap;
+}
 
 .dsh-cheso-translate-card .ct-status {
   display: inline-flex;
@@ -149,6 +146,13 @@
   line-height: 1.4;
   text-decoration: none;
   cursor: pointer;
+}
+
+.dsh-cheso-translate-card .ct-result button.ct-action,
+.dsh-cheso-translate-preview .ct-action {
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
 }
 
 :is(.dsh-cheso-translate-card, .dsh-cheso-translate-preview) .ct-action:hover { background: var(--ct-hover); }
@@ -222,9 +226,6 @@
 
 .dsh-cheso-translate-preview .ct-action {
   flex-shrink: 0;
-  min-height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
   font-weight: 450;
   white-space: nowrap;
 }
@@ -269,6 +270,11 @@
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: repeat(2, minmax(0, 1fr));
   }
+}
+
+.dsh-cheso-translate-preview .ct-preview-loading {
+  padding: 16px;
+  font-size: 12px;
 }
 
 .dsh-cheso-translate-preview .ct-preview-feedback {

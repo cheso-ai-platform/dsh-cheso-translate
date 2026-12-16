@@ -1,17 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import en from '../../locale/en.json';
 import zh from '../../locale/zh.json';
 import styles from './card.css';
-import { rememberCompletion, restoreCompletion } from './completed-results';
 import { isEmbedFormat } from '../embed-format';
+import { POLL_MS, PollRetries } from '../polling';
 import {
-  SERVICE, TOOL_CREATE, TOOL_LOGIN, TOOL_STATUS, httpUrl, ongoing, readCard, terminal,
+  SERVICE, TOOL_CREATE, TOOL_LOGIN, TOOL_STATUS, httpUrl, insufficientCredits, isJobId, ongoing, readCard, terminal,
   type Card, type QueueCancellation, type TranslationFile,
 } from '../protocol';
 
+import { FileIcon } from './file-icon';
+import { restoreResult, sessionResults } from './session-results';
 import { TURN_CARDS, translationTurnDefinition, type TurnCards } from './turn-cards';
 
-export const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'uiConversation'];
+export const inject = ['sessions', 'slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'uiConversation'];
 
 const NAMESPACE = 'dsh-cheso-translate';
 const TAB_ID = NAMESPACE + '-preview';
@@ -25,15 +27,13 @@ const STATUS_LABELS = new Map<string, Key>([
   ['CANCELING', 'cancelPending'],
   ['waiting_submission', 'waitingSubmission'], ['submitting', 'submitting'], ['submission_unknown', 'submissionUnknown'],
   ['submission_failed', 'submissionFailed'], ['fixed_token_rejected', 'tokenRejected'], ['queue_missing', 'queueMissing'],
-  ['account_paused', 'accountPaused'], ['legacy_submission', 'legacySubmission'],
+  ['account_paused', 'accountPaused'],
 ]);
 
 function FileLabel({ name, format, detail }: { name: string; format?: string; detail?: string }) {
-  const extension = (format || name.match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
-  const isImage = ['png', 'jpg', 'jpeg', 'webp'].includes(extension);
-  const short = extension === 'markdown' ? 'MD' : extension === 'jpeg' ? 'JPG' : extension.toUpperCase().slice(0, 4);
+  const extension = format || name.match(/\.([a-z0-9]+)$/i)?.[1];
   return <div className="ct-file">
-    {short && <span className="ct-file-icon" data-kind={isImage ? 'image' : extension} aria-hidden="true">{short}</span>}
+    {extension && <FileIcon format={extension} />}
     <div className="ct-file-copy">
       <span className="ct-file-name" title={name}>{name}</span>
       {detail && <span className="ct-meta">{detail}</span>}
@@ -61,12 +61,12 @@ function isVisibleResultFile(file: TranslationFile): boolean {
 }
 
 class RequestError extends Error {
-  constructor(readonly code?: string, readonly status?: number) {
+  constructor(readonly code?: string, readonly status?: number, readonly retryAfter?: number) {
     super(code ?? 'cheso_request_failed');
   }
 }
 
-async function callHost<T>(site: string, action: string, fields: object = {}, signal?: AbortSignal): Promise<T> {
+async function callHost<T>(site: string | undefined, action: string, fields: object = {}, signal?: AbortSignal): Promise<T> {
   const response = await fetch(SERVICE, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -75,8 +75,17 @@ async function callHost<T>(site: string, action: string, fields: object = {}, si
     signal,
   });
   const body = await response.json().catch(() => null);
-  if (!response.ok || !body) throw new RequestError(body?.error, response.status);
+  if (!response.ok || !body) throw new RequestError(body?.error, response.status, body?.retry_after);
   return body as T;
+}
+
+async function callForCard<T>({ site, queue_id, job_id }: Pick<Card, 'site' | 'queue_id' | 'job_id'>,
+  action: 'status' | 'cancel', sessionId?: string, signal?: AbortSignal): Promise<T> {
+  const scope = sessionId ? { session_id: sessionId } : {};
+  if (queue_id && !job_id) {
+    return callHost<T>(site, action === 'status' ? 'queue-status' : 'queue-cancel', { queue_id, ...scope }, signal);
+  }
+  return callHost<T>(site, action === 'status' ? 'status' : 'queue-cancel', { job_id, ...scope }, signal);
 }
 
 function authorizeUrl(card: Card) {
@@ -121,11 +130,30 @@ function Login({ card, t, onConnected }: { card: Card; t: Translate; onConnected
   </>;
 }
 
-function failureKey(code = ''): Key {
-  if (/password|encrypted/i.test(code)) return 'password';
-  if (/limit|too[_ -]?(large|many)/i.test(code)) return 'tooLarge';
-  if (/unsupported|invalid[_ -]?format/i.test(code)) return 'unsupported';
-  return 'failed';
+function topUpUrl(site: string) {
+  try {
+    return new URL('/agent/subscribe', httpUrl(site)).href;
+  } catch {
+    return;
+  }
+}
+
+function failureMessage({ failure_code: code, account_label, site }: Card, t: Translate) {
+  if (typeof code !== 'string') return;
+  const value = code.trim();
+  if (insufficientCredits(value)) {
+    const url = topUpUrl(site);
+    return <span className="ct-credits">
+      {typeof account_label === 'string' && account_label && <span>{t('chesoAccount')} <bdi>{account_label}</bdi></span>}
+      <span>{t('insufficientCredits')}
+        {url && <a className="ct-top-up" href={url} target="_blank" rel="noreferrer">{t('topUp')}</a>}
+      </span>
+    </span>;
+  }
+  if (/password|encrypted/i.test(value)) return t('password');
+  if (/limit|too[_ -]?(large|many)/i.test(value)) return t('tooLarge');
+  if (/unsupported|invalid[_ -]?format/i.test(value)) return t('unsupported');
+  return value;
 }
 
 function OpenInCheso({ result, t, className }: { result: ResultRef; t: Translate; className: string }) {
@@ -185,16 +213,23 @@ function waitingForSubmission(status: string) {
 
 function tracking(status: string, local = false) {
   return ongoing(status) || waitingForSubmission(status) || status === 'account_paused'
-    || local && ['login_required', 'submission_unknown', 'legacy_submission'].includes(status);
+    || local && ['login_required', 'submission_unknown'].includes(status);
 }
 
 function mergeCard(previous: Card, update: Card): Card {
   if (previous === update) return previous;
+  if (update.status === 'queue_missing') return expireQueue(previous);
   const keepStatus = terminal(previous.status) && (tracking(update.status, !!update.queue_id && !update.job_id) || update.status === 'login_required')
+    || previous.status === 'queue_missing' && !update.job_id && tracking(update.status, true)
     || !!previous.job_id && waitingForSubmission(update.status)
     || previous.status === 'RUNNING' && update.status === 'QUEUED';
   const status = keepStatus ? previous.status : update.status;
   return { ...previous, ...update, status, ...(terminal(status) ? { cancel_requested: false, cancel_failed: false } : {}) };
+}
+
+function expireQueue(card: Card): Card {
+  if (card.job_id || terminal(card.status)) return card;
+  return { ...card, status: 'queue_missing', cancel_requested: false, cancel_failed: false };
 }
 
 function QueueRecovery({ card, t, onUpdate }: { card: Card; t: Translate; onUpdate: (card: Card) => void }) {
@@ -202,118 +237,144 @@ function QueueRecovery({ card, t, onUpdate }: { card: Card; t: Translate; onUpda
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Key>();
   const [confirmRelease, setConfirmRelease] = useState(false);
-  const legacy = card.status === 'legacy_submission';
-
-  async function recover(fields?: { job_id: string } | { no_job: true }) {
+  async function recover(fields: { job_id: string } | { no_job: true }) {
     setBusy(true);
     setError(undefined);
     try {
-      const updated = await callHost<Card>(card.site, legacy ? 'queue-resume' : 'queue-reconcile', { queue_id: card.queue_id, ...fields });
+      const updated = await callHost<Card>(card.site, 'queue-reconcile', { queue_id: card.queue_id, ...fields });
       onUpdate(updated);
     } catch (error) {
-      setError(error instanceof RequestError && error.code === 'account_paused' ? 'accountPaused' : 'recoveryFailed');
+      if (error instanceof RequestError && error.code === 'queue_missing') onUpdate(expireQueue(card));
+      else setError(error instanceof RequestError && error.code === 'account_paused' ? 'accountPaused' : 'recoveryFailed');
     } finally {
       setBusy(false);
     }
   }
 
   return <div className="ct-recovery">
-    {legacy ? <div className="ct-actions">
-      <button type="button" className="ct-action" disabled={busy} onClick={() => void recover()}>{t('resumeWithAccount')}</button>
-    </div> : <>
-      <form className="ct-actions" onSubmit={event => { event.preventDefault(); void recover({ job_id: job.trim() }); }}>
-        <input className="ct-recovery-input" aria-label={t('recoveryJobId')} placeholder="tlj_…" required
-          value={job} onChange={event => setJob(event.target.value)} disabled={busy} />
-        <button type="submit" className="ct-action" disabled={busy || !job.trim()}>{t('linkJob')}</button>
-      </form>
-      <div className="ct-actions">
-        {confirmRelease ? <>
-          <span className="ct-meta">{t('releaseConfirmation')}</span>
-          <button type="button" className="ct-action" disabled={busy} onClick={() => void recover({ no_job: true })}>{t('confirmRelease')}</button>
-          <button type="button" className="ct-action" disabled={busy} onClick={() => setConfirmRelease(false)}>{t('back')}</button>
-        </> : <button type="button" className="ct-action ct-action--link" disabled={busy} onClick={() => setConfirmRelease(true)}>{t('releaseSlot')}</button>}
-      </div>
-    </>}
+    <form className="ct-actions" onSubmit={event => { event.preventDefault(); void recover({ job_id: job.trim() }); }}>
+      <input className="ct-recovery-input" aria-label={t('recoveryJobId')} placeholder="tlj_…" required
+        value={job} onChange={event => setJob(event.target.value)} disabled={busy} />
+      <button type="submit" className="ct-action" disabled={busy || !job.trim()}>{t('linkJob')}</button>
+    </form>
+    <div className="ct-actions">
+      {confirmRelease ? <>
+        <span className="ct-meta">{t('releaseConfirmation')}</span>
+        <button type="button" className="ct-action" disabled={busy} onClick={() => void recover({ no_job: true })}>{t('confirmRelease')}</button>
+        <button type="button" className="ct-action" disabled={busy} onClick={() => setConfirmRelease(false)}>{t('back')}</button>
+      </> : <button type="button" className="ct-action ct-action--link" disabled={busy} onClick={() => setConfirmRelease(true)}>{t('releaseSlot')}</button>}
+    </div>
     {error && <span role="alert" className="ct-meta">{t(error)}</span>}
   </div>;
 }
 
-function TranslationCard({ initial, t, locale, openPreview }: {
-  initial: Card; t: Translate; locale: string; openPreview: (result: ResultRef) => void;
-}) {
-  const [card, setCard] = useState(() => restoreCompletion(initial));
+type CardProps = { t: Translate; locale: string; openPreview: (result: ResultRef) => void; sessionId?: string };
+
+function InterruptedCard({ callId, ...props }: CardProps & { callId: string }) {
+  const { sessionId, t } = props;
+  const [card, setCard] = useState<Card>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!sessionId) return;
+    const controller = new AbortController();
+    setFailed(false);
+    void callHost<Card>(undefined, 'recover-interrupted', { session_id: sessionId, call_id: callId }, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setCard(result); })
+      .catch(error => {
+        // Interruptions during upload have no queue entry.
+        if (!controller.signal.aborted && error.code !== 'queue_missing') setFailed(true);
+      });
+    return () => controller.abort();
+  }, [sessionId, callId, attempt]);
+  if (card) return <TranslationCard initial={card} {...props} />;
+  return failed ? <button type="button" className="ct-action" onClick={() => setAttempt(value => value + 1)}>{t('refresh')}</button> : null;
+}
+
+function TranslationCard({ initial, t, locale, openPreview, sessionId }: CardProps & { initial: Card }) {
+  const [card, setCard] = useState(() => initial);
   const [pollError, setPollError] = useState<Key>();
   const [canceling, setCanceling] = useState(false);
   const [cancelError, setCancelError] = useState<Key>();
   const [refresh, setRefresh] = useState(0);
   const { job_id, queue_id, site, status } = card;
   const local = !!queue_id && !job_id;
-  const active = tracking(status, local);
+  const missingFiles = status === 'SUCCEEDED' && !!job_id && card.files === undefined;
+  const active = tracking(status, local) || missingFiles;
 
   useEffect(() => {
-    rememberCompletion(initial);
-    const update = restoreCompletion(initial);
-    setCard(previous => mergeCard(previous, update));
+    setCard(previous => mergeCard(previous, initial));
   }, [initial]);
 
   useEffect(() => {
     if ((!job_id && !queue_id) || !active) return;
     const controller = new AbortController();
     let timeout: ReturnType<typeof setTimeout>;
-    let delay = 7000;
+    let delay = POLL_MS;
+    let retries = new PollRetries();
+    const retry = (error?: RequestError) => {
+      const next = retries.next(error?.status, error?.retryAfter);
+      if (next === undefined) controller.abort();
+      else delay = next;
+    };
     const poll = async () => {
       try {
         if (document.hidden) return;
-        const update = queue_id ? await callHost<Card>(site, 'queue-status', { queue_id }, controller.signal)
-          : await callHost<Card>(site, 'status', { job_id }, controller.signal);
+        const update = await callForCard<Card>({ site, queue_id, job_id }, 'status', sessionId, controller.signal);
         if (controller.signal.aborted) return;
-        rememberCompletion(update);
-        setCard(previous => tracking(previous.status, local) ? mergeCard(previous, update) : previous);
+        setCard(previous => tracking(previous.status, local) || missingFiles ? mergeCard(previous, update) : previous);
+        if (update.status === 'SUCCEEDED' && update.files === undefined) {
+          setPollError('filesUnavailable');
+          retry();
+          return;
+        }
         setPollError(undefined);
-        delay = 7000;
-        if (!tracking(update.status, local)) {
+        delay = POLL_MS;
+        retries = new PollRetries();
+        if (!tracking(update.status, local) || update.status === 'fixed_token_rejected') {
           controller.abort();
           return;
         }
       } catch (error) {
         if (controller.signal.aborted) return;
         if (error instanceof RequestError && error.code === 'login_required') {
-          setCard(previous => tracking(previous.status, local) ? { ...previous, status: 'login_required' } : previous);
+          setCard(previous => tracking(previous.status, local) || missingFiles ? { ...previous, status: 'login_required' } : previous);
           controller.abort();
           return;
         }
         if (error instanceof RequestError && error.code === 'queue_missing') {
-          setCard(previous => tracking(previous.status, local) ? { ...previous, status: 'queue_missing' } : previous);
+          setCard(expireQueue);
           controller.abort();
           return;
         }
         setPollError(error instanceof RequestError && error.code === 'fixed_token_rejected' ? 'tokenRejected' : 'statusFailed');
-        delay = Math.min(delay * 2, 35_000);
+        retry(error instanceof RequestError ? error : undefined);
       } finally {
         if (!controller.signal.aborted) timeout = setTimeout(poll, delay);
       }
     };
-    timeout = setTimeout(poll, refresh ? 0 : 1500 + Math.random() * 500);
+    timeout = setTimeout(poll, refresh || local || missingFiles ? 0 : 1500 + Math.random() * 500);
     return () => { controller.abort(); clearTimeout(timeout); };
-  }, [active, job_id, local, queue_id, refresh, site]);
+  }, [active, job_id, local, missingFiles, queue_id, refresh, site, sessionId]);
 
   async function cancel() {
     if ((!job_id && !queue_id) || canceling || card.cancel_requested) return;
     setCanceling(true);
     setCancelError(undefined);
     try {
-      const result = await callHost<QueueCancellation>(site, 'queue-cancel', queue_id ? { queue_id } : { job_id });
+      const result = await callForCard<QueueCancellation>(card, 'cancel', sessionId);
       setCard(previous => mergeCard(previous, result.card));
       if (!result.canceled && !result.card.cancel_requested) setCancelError('cancelTooLate');
     } catch (error) {
-      setCancelError(error instanceof RequestError && error.code === 'queue_missing' ? 'queueMissing' : 'cancelFailed');
+      if (error instanceof RequestError && error.code === 'queue_missing') setCard(expireQueue);
+      else setCancelError('cancelFailed');
     } finally {
       setCanceling(false);
     }
   }
 
   const canCancel = !card.cancel_requested && (job_id && (ongoing(status) || status === 'login_required')
-    || local && ['waiting_submission', 'submitting', 'login_required', 'fixed_token_rejected', 'legacy_submission', 'account_paused'].includes(status));
+    || local && ['waiting_submission', 'submitting', 'login_required', 'fixed_token_rejected', 'account_paused'].includes(status));
   const cancellationError = card.cancel_requested ? undefined : cancelError ?? (card.cancel_failed ? 'cancelFailed' : undefined);
   const cancellation = status !== 'CANCELED' && (canCancel || cancellationError) && <div className="ct-actions">
     {canCancel && <button type="button" className="ct-action" disabled={canceling} onClick={cancel}>{t('cancelSubmission')}</button>}
@@ -336,17 +397,18 @@ function TranslationCard({ initial, t, locale, openPreview }: {
   const [translation] = files;
   const statusKey = card.cancel_requested && !terminal(status) ? 'cancelPending' : STATUS_LABELS.get(status) ?? 'statusFailed';
   const hasError = failed || ['submission_unknown', 'submission_failed', 'fixed_token_rejected', 'queue_missing'].includes(status);
-  const failure = failed ? failureKey(card.failure_code) : undefined;
+  const failure = failed ? failureMessage(card, t) : undefined;
   const target = card.target_language && languageName(card.target_language, locale);
   const detail = target && (card.source_language ? `${languageName(card.source_language, locale)} → ${target}` : target);
   return <div className="dsh-cheso-translate-card">
     <header className="ct-header">
       <FileLabel name={translation?.name || card.name || t('title')} format={translation?.format} detail={detail} />
-      <Status state={hasError ? 'error' : active ? 'active' : done ? 'done' : 'idle'}>{t(statusKey)}</Status>
+      <Status state={hasError ? 'error' : done ? 'done' : active ? 'active' : 'idle'}>{t(statusKey)}</Status>
     </header>
-    {failure && failure !== 'failed' && <span className="ct-meta">{t(failure)}</span>}
+    {failure && <span className="ct-meta">{failure}</span>}
     {cancellation}
-    {queue_id && (status === 'submission_unknown' || status === 'legacy_submission') && <QueueRecovery card={card} t={t}
+    {status === 'queue_missing' && <span className="ct-meta">{t('resubmitHint')}</span>}
+    {queue_id && status === 'submission_unknown' && <QueueRecovery card={card} t={t}
       onUpdate={update => setCard(previous => mergeCard(previous, update))} />}
     {active && pollError && <div className="ct-actions">
       <span role="alert" className="ct-meta">{t(pollError)}</span>
@@ -354,13 +416,19 @@ function TranslationCard({ initial, t, locale, openPreview }: {
     </div>}
     {job_id && files.map((file, index) => <ResultActions key={file.file_id + ':' + file.version}
       result={{ job_id, site, file }} featured={index === 0} t={t} openPreview={openPreview} />)}
-    {done && !translation && <span className="ct-meta">{t('empty')}</span>}
+    {done && !translation && !missingFiles && <span className="ct-meta">{t('empty')}</span>}
   </div>;
 }
 
 function savedResult(address: string): ResultRef | undefined {
-  try { return JSON.parse(localStorage.getItem(address) ?? 'null') ?? undefined; }
-  catch { return; }
+  if (!address.startsWith(RESOURCE)) return;
+  try {
+    const [site, job_id, file_id, version, name, format] = JSON.parse(decodeURIComponent(address.slice(RESOURCE.length)));
+    if (typeof site !== 'string' || httpUrl(site).origin !== site || !isJobId(job_id)
+        || typeof file_id !== 'string' || !Number.isSafeInteger(version) || version < 1
+        || typeof name !== 'string' || typeof format !== 'string') return;
+    return { site, job_id, file: { file_id, version, name, format } };
+  } catch { return; }
 }
 
 function previewFailure(error: unknown): Key {
@@ -495,7 +563,7 @@ function Preview({
     setEmbed(undefined);
     setAttempt(value => value + 1);
   }} />;
-  if (!embed) return <p role="status" style={{ padding: 16 }}>{t('previewLoading')}</p>;
+  if (!embed) return <p className="ct-preview-loading" role="status">{t('previewLoading')}</p>;
   return <iframe ref={frame} title={source ? t('source') : file.name} src={embed}
     referrerPolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
     style={{ display: 'block', width: '100%', height: '100%', border: 0 }} />;
@@ -535,19 +603,24 @@ export function apply(ctx: any) {
     return () => sheet.remove();
   });
   function openPreview(result: ResultRef) {
-    const address = RESOURCE + encodeURIComponent(JSON.stringify([result.site, result.job_id, result.file.file_id, result.file.version]));
-    try { localStorage.setItem(address, JSON.stringify(result)); } catch { /* current tab still has its navigation parameters */ }
+    const { site, job_id, file: { file_id, version, name, format } } = result;
+    const address = RESOURCE + encodeURIComponent(JSON.stringify([site, job_id, file_id, version, name, format]));
     ctx.sidebarRight.openResource(address, { kind: TAB_ID, params: result });
   }
   const locale = () => ctx.locale.getLocale?.().active || document.documentElement.lang || 'en';
   ctx.uiConversation.events.register(translationTurnDefinition);
   ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
     name: 'conversation.chat.turnTail', id: TURN_CARDS, locale: NAMESPACE,
-  }, ({ turn, t }: { turn: { data: ReadonlyMap<string, TurnCards> }; t: Translate }) => {
+  }, ({ turn, t, sessionId }: { turn: { data: ReadonlyMap<string, TurnCards> }; t: Translate; sessionId?: string }) => {
     const cards = turn.data.get(TURN_CARDS);
+    const source = cards?.size && sessionId ? ctx.sessions?.binding(sessionId)?.eventSource : undefined;
+    const store = sessionResults(source, sessionId);
+    const results = useSyncExternalStore(store.subscribe, store.getSnapshot);
     if (!cards?.size) return null;
-    return Array.from(cards, ([key, card]) =>
-      <TranslationCard key={key} initial={card} t={t} locale={locale()} openPreview={openPreview} />);
+    const props = { t, locale: locale(), openPreview, sessionId };
+    return Array.from(cards, ([key, { callId, card }]) => card
+      ? <TranslationCard key={key} initial={restoreResult(card, results.get(callId))} {...props} />
+      : <InterruptedCard key={sessionId + ':' + key} callId={callId} {...props} />);
   }));
 
   for (const tool of [TOOL_CREATE, TOOL_STATUS, TOOL_LOGIN]) {

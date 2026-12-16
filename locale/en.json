@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Cheso File Translator",
-    "description": "Translate PDF files, images, Markdown and HTML with Cheso in DeepSeek Harness.",
+    "description": "Translate PDF files, images, Markdown and HTML with Cheso, supporting online preview and download.",
     "detail": "README.md"
   },
   "messages": {
@@ -11,8 +11,6 @@
     "submitting": "Submitting to Cheso…",
     "submissionUnknown": "Cheso hasn’t confirmed submission. Check Cheso before submitting again.",
     "accountPaused": "Paused. Switch back to the original Cheso account.",
-    "legacySubmission": "Earlier queue request. Confirm the current account before submitting.",
-    "resumeWithAccount": "Submit with this account",
     "recoveryJobId": "Cheso job ID",
     "linkJob": "Verify and link job",
     "releaseSlot": "No matching job. Release slot.",
@@ -21,7 +19,8 @@
     "back": "Back",
     "recoveryFailed": "Could not update the queue. Check the job ID, source file version, and languages, then retry.",
     "submissionFailed": "Could not submit the file to Cheso.",
-    "queueMissing": "This request is no longer in the DSH translation queue.",
+    "queueMissing": "Check submission status",
+    "resubmitHint": "Check Cheso for a matching job. If there is none, submit the translation again.",
     "cancelSubmission": "Cancel",
     "cancelPending": "Cancel requested…",
     "cancelTooLate": "This translation could not be canceled. Check its current status on the card.",
@@ -30,7 +29,11 @@
     "running": "Translating…",
     "done": "Translation ready",
     "failed": "Translation failed",
+    "insufficientCredits": "Insufficient credits. Please top up and try again.",
+    "chesoAccount": "Cheso account",
+    "topUp": "Top up",
     "canceled": "Canceled",
+    "filesUnavailable": "Could not load the translated files. Please try again.",
     "empty": "Cheso did not return a downloadable translation.",
     "connect": "Connect Cheso",
     "authorize": "Authorize in Cheso",

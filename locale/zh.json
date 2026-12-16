@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Cheso 文件翻译",
-    "description": "在 DeepSeek Harness 里用 Cheso 翻译 PDF、图片、Markdown 和 HTML。",
+    "description": "使用 Cheso 翻译 PDF、图片、Markdown 和 HTML 文件，支持在线预览和下载",
     "detail": "README.zh.md"
   },
   "messages": {
@@ -11,8 +11,6 @@
     "submitting": "正在提交到 Cheso…",
     "submissionUnknown": "Cheso 尚未确认提交，请先在 Cheso 核对任务。",
     "accountPaused": "已暂停，请切回原 Cheso 账号。",
-    "legacySubmission": "旧队列请求，请确认用当前账号提交。",
-    "resumeWithAccount": "用当前账号提交",
     "recoveryJobId": "Cheso 任务 ID",
     "linkJob": "关联并核对任务",
     "releaseSlot": "没有对应任务，释放名额",
@@ -21,7 +19,8 @@
     "back": "返回",
     "recoveryFailed": "无法更新队列。请检查任务 ID、原文件版本和翻译语言后重试。",
     "submissionFailed": "未能向 Cheso 提交文件。",
-    "queueMissing": "在当前 DSH 翻译队列中找不到这条请求。",
+    "queueMissing": "提交状态待核对",
+    "resubmitHint": "请先在 Cheso 核对。若没有对应任务，请重新提交翻译。",
     "cancelSubmission": "取消",
     "cancelPending": "正在取消…",
     "cancelTooLate": "当前状态无法取消，请查看卡片上的最新状态。",
@@ -30,7 +29,11 @@
     "running": "正在翻译…",
     "done": "翻译完成",
     "failed": "翻译失败",
+    "insufficientCredits": "积分不足，请充值后重试",
+    "chesoAccount": "Cheso 账号",
+    "topUp": "去充值",
     "canceled": "已取消",
+    "filesUnavailable": "暂时无法获取译文文件，请稍后重试。",
     "empty": "Cheso 未返回可下载的译文。",
     "connect": "连接 Cheso",
     "authorize": "去 Cheso 授权",

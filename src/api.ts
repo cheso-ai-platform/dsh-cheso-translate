@@ -38,8 +38,18 @@ type RequestOptions = {
 
 type WhoAmI = { user?: { username?: string; user_id?: string | number } };
 
+function accountLabel(username: string, userId: string) {
+  if (!username) return 'ID …' + userId.slice(-4);
+  const at = username.indexOf('@');
+  if (at > 0) return username.slice(0, Math.min(2, at)) + '***' + username.slice(at);
+  // Numeric usernames are common. Only mask mainland mobile or explicit international formats.
+  const phone = username.replace(/[ ()-]/g, '');
+  if (/^(?:(?:86)?1[3-9]\d{9}|\+[1-9]\d{6,14})$/.test(phone)) return '***' + phone.slice(-4);
+  return username;
+}
+
 export class ChesoApi {
-  private identity?: { token: string; account: string };
+  private identity?: { token: string; account: string; label: string };
 
   constructor(
     readonly base: string,
@@ -67,6 +77,10 @@ export class ChesoApi {
     return this.withToken(requestSignal, token => this.identify(token, requestSignal, recheck));
   }
 
+  accountLabel(account: string) {
+    return this.identity?.account === account ? this.identity.label : undefined;
+  }
+
   private requestSignal(signal?: AbortSignal, timeoutMs = 30_000) {
     const timeout = AbortSignal.timeout(timeoutMs);
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -80,7 +94,10 @@ export class ChesoApi {
       return await run(token);
     } catch (error) {
       if (!(error instanceof ChesoApiError) || error.status !== 401) throw error;
-      if (fixed) throw new FixedTokenRejected();
+      if (fixed) {
+        if (this.identity?.token === fixed) this.identity = undefined;
+        throw new FixedTokenRejected();
+      }
     }
     // Retry only after an explicit authentication rejection, using the same account check again.
     const refreshed = await this.auth.token(signal, token);
@@ -100,7 +117,7 @@ export class ChesoApi {
     const subject = userId ? `id:${userId}` : username ? `username:${username}` : undefined;
     if (!subject) throw new Error('Cheso 未返回可识别的账号信息。');
     const account = createHash('sha256').update(subject).digest('hex');
-    this.identity = { token, account };
+    this.identity = { token, account, label: accountLabel(username, userId) };
     return account;
   }
 
@@ -131,7 +148,8 @@ export class ChesoApi {
     catch { payload = null; }
     // Cheso 也会在成功的 HTTP 响应中通过非零业务错误码报告失败。
     if (!response.ok || typeof payload?.code === 'number' && payload.code !== 0) {
-      const retryAfter = Number(response.headers.get('retry-after'));
+      const header = response.headers.get('retry-after')?.trim();
+      const retryAfter = !header ? 0 : /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - Date.now()) / 1000);
       throw new ChesoApiError(response.status, payload?.code, retryAfter > 0 ? retryAfter : undefined);
     }
     if (!payload || typeof payload !== 'object') throw new ChesoApiError(response.status);

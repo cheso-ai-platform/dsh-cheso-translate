@@ -5,10 +5,13 @@ import z from '@deepseek-ai/schemastery';
 import { AccountChanged, ChesoApi, ChesoApiError, FixedTokenRejected } from './api';
 import { CHESO_CALLBACK_PATH, ChesoAuthorization, LoginRequired } from './auth';
 import { uploadTranslationSource, userAttachmentBlocks } from './files';
+import { findTranslationResult, type TranslationSession } from './history';
 import {
-  CARD_MARKER, LANGUAGES, SERVICE, TOOL_CANCEL, TOOL_CREATE, TOOL_LOGIN, TOOL_STATUS, httpUrl, readCard, terminal,
+  LANGUAGES, SERVICE, TOOL_CANCEL, TOOL_CREATE, TOOL_LOGIN, TOOL_STATUS, httpUrl, insufficientCredits, isJobId, renderCard, terminal,
   type Card, type QueueCancellation,
 } from './protocol';
+import { TranslationJobs, type PollResult } from './jobs';
+import { PollRetries } from './polling';
 import { TranslationQueue } from './queue';
 
 export const name = 'cheso-translate';
@@ -40,10 +43,6 @@ type PendingRequest = {
   resuming?: boolean;
 };
 
-function isJobId(id: unknown): id is string {
-  return typeof id === 'string' && /^tlj_[a-z0-9_-]+$/i.test(id);
-}
-
 function jobPath(jobId: string) {
   if (!isJobId(jobId)) throw new Error('请输入任务卡片上的翻译任务 ID。');
   return '/api/v1/translations/' + jobId;
@@ -58,7 +57,7 @@ function cancellationReference({ queue_id, job_id }: { queue_id?: unknown; job_i
   if (isJobId(job_id) && queue_id === undefined) return { job_id };
 }
 
-function toCard(result: Translation, site: string): Card {
+function toCard(result: Translation, site: string, accountLabel?: string): Card {
   jobPath(result.job_id);
   if (typeof result.status !== 'string' || !result.status) throw new Error('Cheso 未返回完整的任务状态。');
   const reportedStatus = result.status.toUpperCase();
@@ -80,6 +79,7 @@ function toCard(result: Translation, site: string): Card {
     ...(result.target_language ? { target_language: result.target_language } : {}),
     ...(result.source_language ? { source_language: result.source_language } : {}),
     ...(result.failure?.code ? { failure_code: result.failure.code } : {}),
+    ...(status === 'FAILED' && insufficientCredits(result.failure?.code) && accountLabel ? { account_label: accountLabel } : {}),
     ...(status === 'SUCCEEDED' ? { files } : {}),
   };
 }
@@ -100,6 +100,7 @@ const output = {
       target_language: { type: 'string' as const },
       source_language: { type: 'string' as const },
       failure_code: { type: 'string' as const },
+      account_label: { type: 'string' as const },
       user_code: { type: 'string' as const },
       verification_uri: { type: 'string' as const },
       files: {
@@ -115,15 +116,7 @@ const output = {
       },
     },
   } as const,
-  render: (_args: unknown, card: Card) => {
-    const summary = card.status === 'login_required'
-      ? card.retry_call_id ? '请用户通过卡片连接 Cheso 账号。用户要求继续时，传 retry_call_id 恢复原请求。' : '请用户通过卡片连接 Cheso 账号，再查询任务。'
-      : card.job_id ? `Cheso 翻译任务 ${card.job_id}：${card.status}。在任务卡片查看进度和结果。`
-        : card.status === 'waiting_submission' ? '文件已加入 DSH 翻译队列。有空余名额时会自动提交，请在任务卡片查看进度。'
-          : card.status === 'submission_unknown' ? 'Cheso 暂未确认收到提交。请在任务卡片查看状态，避免重复提交。'
-            : `Cheso 账号：${card.status}。请通过卡片完成授权。`;
-    return [{ type: 'text' as const, text: `${summary}\n${CARD_MARKER}${JSON.stringify(card)}` }];
-  },
+  render: (_args: unknown, card: Card) => renderCard(card),
 };
 
 function json(body: unknown, status = 200) {
@@ -135,6 +128,20 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
   const auth = new ChesoAuthorization(ctx.credentials, base);
   const api = new ChesoApi(base, auth, () => config.token?.trim());
   const pending = new WeakMap<object, Map<string, PendingRequest>>();
+
+  async function requestSession(id: unknown): Promise<TranslationSession | undefined> {
+    if (typeof id !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(id)) return;
+    const live = ctx.get('sessions')?.get(id);
+    if (live) return live;
+    try {
+      const resumed = await ctx.get('sessionController')?.resolveAgent(id);
+      if (resumed?.error) throw new Error('DSH 暂时无法读取会话。');
+      return resumed?.agent?.session;
+    } catch (error) {
+      ctx.logger?.warn?.('Could not open the translation session', error);
+      throw error;
+    }
+  }
 
   function callbackAddress() {
     try {
@@ -174,8 +181,42 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
     return result;
   }
 
-  async function remoteStatus(jobId: string, account: string, signal: AbortSignal) {
-    return toCard(await verifiedTranslation(jobId, account, signal), base);
+  // Both the queue and the DSH watcher check active jobs. Share one retry
+  // budget so neither can bypass the other's backoff. A stopped check says
+  // nothing about the translation's outcome and must not free its slot.
+  const backoff = new Map<string, { retries: PollRetries; nextAt: number }>();
+  async function remoteStatus(jobId: string, account: string, signal: AbortSignal): Promise<Card> {
+    const key = account + '/' + jobId;
+    try {
+      const card = toCard(await verifiedTranslation(jobId, account, signal), base, api.accountLabel(account));
+      backoff.delete(key);
+      return card;
+    } catch (error) {
+      if (error instanceof LoginRequired || error instanceof FixedTokenRejected || error instanceof AccountChanged) {
+        // The scheduler checks the current account before it can poll again.
+        backoff.delete(key);
+      } else if (!signal.aborted && (queue.tracks(jobId, account) || jobs.has(jobId))) {
+        const retries = backoff.get(key)?.retries ?? new PollRetries();
+        const delay = error instanceof ChesoApiError ? retries.next(error.status, error.retryAfter)
+          : retries.next();
+        if (delay !== undefined || queue.tracks(jobId, account)) {
+          backoff.set(key, { retries, nextAt: delay === undefined ? Infinity : Date.now() + delay });
+        } else backoff.delete(key);
+      }
+      throw error;
+    }
+  }
+
+  async function backgroundStatus(jobId: string, account: string, signal: AbortSignal): Promise<PollResult> {
+    const key = account + '/' + jobId;
+    const remaining = (backoff.get(key)?.nextAt ?? 0) - Date.now();
+    if (remaining > 0) return Number.isFinite(remaining) ? { retryIn: remaining } : undefined;
+    try {
+      return { card: await remoteStatus(jobId, account, signal) };
+    } catch {
+      const next = backoff.get(key)?.nextAt;
+      return next && Number.isFinite(next) ? { retryIn: Math.max(1, next - Date.now()) } : undefined;
+    }
   }
 
   async function cancelRemote(jobId: string, account: string, signal: AbortSignal): Promise<Card> {
@@ -191,7 +232,7 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
     }
     const acknowledgment = typeof accepted?.status === 'string' && accepted.status
       && (accepted.job_id === undefined || accepted.job_id === jobId)
-      ? toCard({ ...accepted, job_id: jobId, status: accepted.status }, base) : undefined;
+      ? toCard({ ...accepted, job_id: jobId, status: accepted.status }, base, api.accountLabel(account)) : undefined;
     if (acknowledgment?.status === 'CANCELED') return acknowledgment;
     const latest = await remoteStatus(jobId, account, signal).catch(() => undefined);
     if (latest && terminal(latest.status)) return latest;
@@ -206,42 +247,102 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
     const key = JSON.stringify([account, jobId]);
     const existing = cancellations.get(key);
     if (existing) return existing;
-    const operation = cancelRemote(jobId, account, cancellationLifetime.signal).then(async card => {
-      await queue.recordCancellation(card, account);
+    const operation = cancelRemote(jobId, account, cancellationLifetime.signal).then(card => {
+      backoff.delete(account + '/' + jobId);
+      queue.recordCancellation(card, account);
+      jobs.observe(card);
       return card;
     }).finally(() => { cancellations.delete(key); });
     cancellations.set(key, operation);
     return operation;
   }
 
-  const queue = new TranslationQueue(ctx.credentials, base, signal => api.account(signal), async ({ name, ...body }, account, signal, onUnconfirmed) => {
+  const warn = (error: unknown) => ctx.logger?.warn?.('Cheso background tracking failed', error);
+  const jobs: TranslationJobs = new TranslationJobs(
+    () => ctx.get('jobs'), session => ctx.get('sessions')?.flush?.(session),
+    async (id, account, signal) => {
+      const result = await backgroundStatus(id, account, signal);
+      return result && 'card' in result ? { card: queue.observe(result.card, account) } : result;
+    },
+    id => queue.stopSubmission(id), warn,
+  );
+
+  const queue = new TranslationQueue(base, signal => api.account(signal), async ({ name, ...body }, account, signal, onUnconfirmed) => {
     const result = await api.request<Translation>('/api/v1/translations/create', { signal, body, account, onUnconfirmed });
     return {
-      ...toCard(result, base), name, target_language: body.target_language,
+      ...toCard(result, base, api.accountLabel(account)), name, target_language: body.target_language,
       ...(body.source_language ? { source_language: body.source_language } : {}),
     };
-  }, remoteStatus, cancelSubmitted);
+  }, async (id, account, signal) => {
+    if (jobs.has(id)) return;
+    const result = await backgroundStatus(id, account, signal);
+    if (result && 'card' in result) return result.card;
+  }, cancelSubmitted, card => jobs.observe(card));
   ctx.effect(() => {
     queue.wake();
     return () => {
       queue.close();
+      jobs.close();
       cancellationLifetime.abort();
     };
   });
 
   async function status(jobId: string, signal: AbortSignal, account?: string) {
     const owner = account ?? await api.account(signal);
-    return queue.observe(await remoteStatus(jobId, owner, signal), owner);
+    const result = queue.observe(await remoteStatus(jobId, owner, signal), owner);
+    jobs.observe(result);
+    return result;
   }
 
-  async function cancelTranslation(reference: NonNullable<ReturnType<typeof cancellationReference>>, signal: AbortSignal): Promise<QueueCancellation | undefined> {
-    const queued = reference.queue_id ? await queue.cancel(reference.queue_id, signal) : undefined;
-    if (reference.queue_id && (!queued || !queued.card.job_id || terminal(queued.card.status) || queued.card.cancel_requested)) return queued;
+  function resumeTracking(session: TranslationSession, callId: string, card: Card, account: string) {
+    try { jobs.start({ session, callId, rootCallId: callId }, card, account); }
+    catch (error) { warn(error); }
+  }
+
+  async function restoredStatus(reference: { job_id?: string; queue_id?: string }, sessionId: unknown, signal: AbortSignal) {
+    if (reference.job_id && (jobs.has(reference.job_id) || !sessionId)) return status(reference.job_id, signal);
+    const session = await requestSession(sessionId);
+    const match = session && await findTranslationResult(session, base, reference);
+    const saved = match?.card;
+    if (saved && (saved.status === 'CANCELED' || saved.status === 'FAILED' || saved.status === 'submission_failed')) return saved;
+    const id = saved?.job_id ?? reference.job_id;
+    if (!id) return;
+    // Restore the binding before contacting Cheso, even if the account needs to sign in again.
+    if (saved?.status === 'SUCCEEDED') {
+      if (saved.files) return saved;
+      // A failed file lookup must not undo a recorded success.
+      try {
+        const remote = await status(id, signal);
+        if (remote.status === 'SUCCEEDED') return { ...saved, ...remote };
+      } catch (error) {
+        if (error instanceof LoginRequired || signal.aborted) throw error;
+      }
+      return saved;
+    }
+    if (reference.queue_id && saved?.job_id) return saved;
     const account = await api.account(signal);
-    if (reference.queue_id && (await queue.get(reference.queue_id, account))?.status === 'account_paused') throw new AccountChanged();
-    const jobId = queued?.card.job_id ?? reference.job_id!;
+    const card = { ...saved, ...await status(id, signal, account) };
+    if (session && match && !terminal(match.card.status)) resumeTracking(session, match.callId, card, account);
+    return card;
+  }
+
+  async function cancelTranslation(reference: NonNullable<ReturnType<typeof cancellationReference>>, signal: AbortSignal,
+    session?: TranslationSession): Promise<QueueCancellation | undefined> {
+    const queued = reference.queue_id ? queue.cancel(reference.queue_id, signal) : undefined;
+    if (queued && (!queued.card.job_id || terminal(queued.card.status) || queued.card.cancel_requested)) return queued;
+    const match = !queued && session && (!reference.job_id || !jobs.has(reference.job_id))
+      ? await findTranslationResult(session, base, reference) : undefined;
+    const recorded = match?.card;
+    if (recorded && terminal(recorded.status)) return { canceled: recorded.status === 'CANCELED', card: recorded };
+    const jobId = queued?.card.job_id ?? reference.job_id ?? recorded?.job_id;
+    if (!jobId) return;
+    const account = await api.account(signal);
+    if (reference.queue_id && queue.get(reference.queue_id, account)?.status === 'account_paused') throw new AccountChanged();
+    const resume = session && match && !jobs.has(jobId);
     const result = await cancelSubmitted(jobId, account, signal);
-    return { canceled: result.status === 'CANCELED', card: { ...queued?.card, ...result, cancel_failed: false } };
+    const card = { ...recorded, ...queued?.card, ...result, cancel_failed: false };
+    if (resume) resumeTracking(session, match.callId, card, account);
+    return { canceled: result.status === 'CANCELED', card };
   }
 
   ctx.tools.register(defineTool({
@@ -278,10 +379,21 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
         request.uploadedAccount = account;
         // A resumed request is consumed when the scheduler accepts it.
         consumeRetry = true;
-        return await queue.enqueue({
+        const card = await queue.enqueue({
           ...uploaded, target_language: request.target_language,
           ...(request.source_language ? { source_language: request.source_language } : {}),
-        }, account, exec.signal);
+        }, account, exec.signal, session?.id && exec.callId ? { sessionId: session.id, callId: exec.callId } : undefined);
+        if (session && !terminal(card.status)) {
+          try { jobs.start({ session, callId: exec.callId, rootCallId: exec.rootCallId }, card, account); }
+          catch (error) {
+            // Never risk an untraceable submission when the host rejects a background job.
+            if (card.queue_id && queue.stopWaiting(card.queue_id)) {
+              throw new Error('DSH 暂时无法接收更多后台任务，请稍后重新提交。', { cause: error });
+            }
+            warn(error);
+          }
+        }
+        return card;
       } catch (error) {
         if (!(error instanceof LoginRequired)) throw error;
         consumeRetry = false;
@@ -348,20 +460,9 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
       const reference = cancellationReference(args);
       if (!reference) throw new Error('请提供一个翻译队列 ID 或 Cheso 任务 ID。');
       const session = exec.agent?.session;
-      const events = await session?.readEvents?.(session.inheritedEventCount) ?? [];
-      const calls = new Set<string>();
-      let match: Card | undefined;
-      for (const event of events) {
-        if (event.type === 'tool/call' && [TOOL_CREATE, TOOL_STATUS].includes(event.data.name)) calls.add(event.data.callId);
-        if (event.type !== 'tool/result' || event.data.message.isError || !calls.has(event.data.message.source.callId)) continue;
-        const card = readCard(event.data.message);
-        if (card?.site === base && (reference.queue_id ? card.queue_id === reference.queue_id : card.job_id === reference.job_id)) {
-          match = card;
-          break;
-        }
-      }
+      const match = session && (await findTranslationResult(session, base, reference))?.card;
       if (!match) throw new Error('在当前对话里找不到对应的翻译请求。');
-      const result = await cancelTranslation(reference, exec.signal);
+      const result = await cancelTranslation(reference, exec.signal, session);
       if (!result) throw new Error('找不到这条翻译请求。');
       const name = result.card.name ?? match.name;
       const status = result.canceled ? 'canceled' : result.card.cancel_requested ? 'cancel_requested' : 'not_canceled';
@@ -419,6 +520,15 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
           return json({ error: 'invalid_request' }, 415);
         }
         const data = await request.json().catch(() => null);
+        // An aborted tool result has neither the site nor the queue ID. Only
+        // look up the original in-memory entry, never dispatch a remote request.
+        if (data?.action === 'recover-interrupted' && (data.site === undefined || data.site === base)) {
+          if (typeof data.session_id !== 'string' || !data.session_id || typeof data.call_id !== 'string' || !data.call_id) {
+            return json({ error: 'invalid_request' }, 400);
+          }
+          const card = queue.recover(data.session_id, data.call_id);
+          return card ? json(card) : json({ error: 'queue_missing' }, 404);
+        }
         if (!data || data.site !== base) return json({ error: 'unknown_site' }, 400);
         const signal = request.signal;
         try {
@@ -433,12 +543,16 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
               queue.wake();
               return json({ site: base, status: 'signed_in' });
             case 'status':
-              return json(await status(data.job_id, signal));
+              if (!isJobId(data.job_id)) return json({ error: 'invalid_request' }, 400);
+              return json(await restoredStatus({ job_id: data.job_id }, data.session_id, signal));
             case 'queue-status': {
               if (!isQueueId(data.queue_id)) return json({ error: 'invalid_request' }, 400);
-              const card = await queue.get(data.queue_id);
-              if (!card) return json({ error: 'queue_missing' }, 404);
-              if (terminal(card.status) || card.status === 'legacy_submission') return json(card);
+              const card = queue.get(data.queue_id);
+              if (!card) {
+                const restored = await restoredStatus({ queue_id: data.queue_id }, data.session_id, signal);
+                return restored ? json(restored) : json({ error: 'queue_missing' }, 404);
+              }
+              if (terminal(card.status)) return json(card);
               let account: string;
               try { account = await api.account(signal); }
               catch (error) {
@@ -447,14 +561,15 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
                 if (error instanceof FixedTokenRejected) return json({ ...card, status: 'fixed_token_rejected' });
                 throw error;
               }
-              const scoped = await queue.get(data.queue_id, account);
+              const scoped = queue.get(data.queue_id, account);
+              queue.accountAvailable();
               if (!scoped?.job_id || scoped.status === 'account_paused' || terminal(scoped.status)) return json(scoped ?? card);
               return json({ ...scoped, ...await status(scoped.job_id, signal, account) });
             }
             case 'queue-cancel': {
               const reference = cancellationReference(data);
               if (!reference) return json({ error: 'invalid_request' }, 400);
-              const result = await cancelTranslation(reference, signal);
+              const result = await cancelTranslation(reference, signal, await requestSession(data.session_id));
               return result ? json(result) : json({ error: 'queue_missing' }, 404);
             }
             case 'queue-reconcile': {
@@ -462,14 +577,9 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
                 || isJobId(data.job_id) && data.no_job === undefined)) return json({ error: 'invalid_request' }, 400);
               const account = await api.account(signal);
               const job = data.job_id ? await verifiedTranslation(data.job_id, account, signal) : undefined;
-              const card = await queue.reconcile(data.queue_id, account, signal, job && {
-                card: toCard(job, base), sourceFileId: job.source_file_id, sourceVersion: job.source_version,
+              const card = queue.reconcile(data.queue_id, account, signal, job && {
+                card: toCard(job, base, api.accountLabel(account)), sourceFileId: job.source_file_id, sourceVersion: job.source_version,
               });
-              return card ? json(card) : json({ error: 'queue_missing' }, 404);
-            }
-            case 'queue-resume': {
-              if (!isQueueId(data.queue_id)) return json({ error: 'invalid_request' }, 400);
-              const card = await queue.resumeLegacy(data.queue_id, await api.account(signal), signal);
               return card ? json(card) : json({ error: 'queue_missing' }, 404);
             }
             case 'download':
@@ -507,7 +617,7 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
           if (error instanceof FixedTokenRejected) return json({ error: 'fixed_token_rejected' }, 401);
           if (error instanceof AccountChanged) return json({ error: 'account_paused' }, 409);
           if (error instanceof ChesoApiError && [403, 404, 429].includes(error.status)) {
-            return json({ error: 'cheso_request_failed' }, error.status);
+            return json({ error: 'cheso_request_failed', retry_after: error.retryAfter }, error.status);
           }
           return json({ error: 'cheso_request_failed' }, 502);
         }
