@@ -347,10 +347,10 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
 
   ctx.tools.register(defineTool({
     name: TOOL_CREATE,
-    description: 'Translate an existing file with Cheso in DSH (PDF, PNG, JPEG, WebP, Markdown or HTML). Use this for explicit FILE translation requests. Ask for the target language if missing. The card tracks progress and delivers results.',
+    description: 'Translate a full research paper or document with Cheso (PDF, PNG, JPEG, WebP, Markdown or HTML). Use for requests such as “帮我翻译这个论文 <arXiv link>” or “translate this paper”. For a paper link, including an arXiv abstract page, first download the original PDF to the DSH workspace, then call this tool with its local path. The task card provides progress and the translated file.',
     parameters: {
-      file: { type: 'string', description: 'Exact attachment name or explicitly requested local path. Omit for the single attachment in the current user message.' },
-      target_language: { type: 'string', enum: [...LANGUAGES], description: 'Required for new work. Omit only when resuming an existing retry_call_id.' },
+      file: { type: 'string', description: 'Exact attachment name or actual local path of the original file, including a PDF downloaded to the DSH workspace. For a paper URL, pass the downloaded PDF path. Omit for the single attachment in the current user message.' },
+      target_language: { type: 'string', enum: [...LANGUAGES], description: 'Required for new work. Use the requested language, or infer it from the conversation when clear, such as zh for a Chinese request to translate an English paper. Omit only when resuming with retry_call_id.' },
       source_language: { type: 'string', enum: [...LANGUAGES], description: 'Omit to detect the source language automatically.' },
       retry_call_id: { type: 'string', description: 'Pass only this value from the login_required result after the user has completed authorization and asks to continue.' },
     },
@@ -474,7 +474,14 @@ export function apply(ctx: any, config: { baseUrl: string; token?: string }) {
     promptCtx.effect(() => promptCtx.systemPrompt.section({
       name: 'cheso-translate:routing',
       order: promptCtx.systemPrompt.getSectionOrder('TOOLS_SDK'),
-      text: 'Use cheso_translate_file for explicit translation of an existing file, one call per file. Ask for a missing target language and use the original attachment. If the result is login_required, direct the user to the card, then resume only with its retry_call_id when asked. A waiting_submission result is queued in DSH and will be submitted automatically. A submission_unknown result may already have created a job. If the user explicitly asks to cancel a translation, call cheso_translate_cancel with either the queue_id or job_id of the matching file from this conversation and report the actual outcome. If the user supplies a job ID without a matching result, look it up with cheso_translate_status first. Ask which file only if the request is ambiguous. For new translations, acknowledge briefly and direct the user to the card. Only mention job IDs or raw statuses if asked. Do not repeatedly call status or automatically resubmit a queued, accepted, or unconfirmed translation.',
+      text: [
+        'Use cheso_translate_file for full-document translation, including “帮我翻译这个论文 https://arxiv.org/abs/<id>”, “翻译这篇论文” and “translate this paper”. An arXiv abstract-page link identifies the full paper by default. Handle requests limited to an abstract, excerpt, or summary directly in chat.',
+        'For a paper URL, use the available tools to download the original PDF into the DSH working directory. From an arXiv abstract page, follow View PDF for the linked paper version. Once the PDF is saved, call cheso_translate_file with file set to the actual local PDF path and target_language set to the intended language. DSH asks for confirmation before uploading a local file.',
+        'If the user supplied the original attachment or local file, use it directly. If given only a paper title or DOI, locate the matching original PDF and follow the same download-and-translate workflow. Ask the user to attach the original PDF if you cannot retrieve it. Ask which paper only if the match is ambiguous.',
+        'Use the requested target language. When the target is implicit and clear, infer it from the conversation (for example, zh for a Chinese request to translate an English paper). Ask if unclear. Leave source_language unset for automatic detection. Make one call per original paper or file.',
+        'When login is required, direct the user to the card. After authorization, resume only with its retry_call_id when asked. For a new translation, acknowledge briefly and direct the user to the card for progress and results. DSH submits waiting jobs automatically. Leave queued, accepted, and unconfirmed submissions to the existing card. Mention job IDs and raw statuses only on request. Check status only when asked or when identifying a job the user asks to cancel.',
+        'If the user explicitly asks to cancel a translation, call cheso_translate_cancel with the queue_id or job_id of the matching file from this conversation and report the actual outcome. For a supplied job ID without a matching result, look it up with cheso_translate_status first. Ask which file only if the cancellation is ambiguous.',
+      ].join('\n'),
     }), 'cheso-translate: routing');
   });
 

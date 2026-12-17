@@ -1,7 +1,7 @@
 {
   "name": "dsh-cheso-translate",
   "version": "0.1.0",
-  "description": "Translate PDF files, images, Markdown and HTML in DeepSeek Harness with Cheso",
+  "description": "Cheso File Translator supports research papers, PDFs, images, HTML, Markdown, and other formats.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

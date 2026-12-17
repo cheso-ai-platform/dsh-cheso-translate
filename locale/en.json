@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Cheso File Translator",
-    "description": "Translate PDF files, images, Markdown and HTML with Cheso, supporting online preview and download.",
+    "description": "Cheso File Translator supports research papers, PDFs, images, HTML, Markdown, and other formats. Preview the original and translation side by side.",
     "detail": "README.md"
   },
   "messages": {

@@ -166,7 +166,7 @@ function sessionHistory(file, bytes) {
   };
 }
 
-test('translates all four input categories using the confirmed source version', async t => {
+test('translates attachments and a downloaded PDF using the confirmed source version', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'translate-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const [name, mime, type] of [
@@ -174,12 +174,15 @@ test('translates all four input categories using the confirmed source version', 
     ['screen.png', 'image/png', 'image'],
     ['page.html', 'text/html', 'file'],
     ['guide.md', 'text/markdown', 'file'],
+    ['arxiv-2612.26943.pdf', 'application/pdf'],
   ]) {
     await t.test(name, async t => {
       const file = path.join(dir, name);
       const bytes = Buffer.from('fixture');
       await writeFile(file, bytes);
-      const { tools } = plugin({ file, token: 'fixture-token' });
+      const approvals = [];
+      const { tools, close } = plugin({ file, token: 'fixture-token', approvals });
+      t.after(close);
       const calls = [];
       t.mock.method(globalThis, 'fetch', async (url, options) => {
         const route = new URL(url).pathname;
@@ -188,6 +191,11 @@ test('translates all four input categories using the confirmed source version', 
           case '/api/v1/whoami':
             return identity();
           case '/api/v1/files/presign':
+            assert.equal(approvals.length, type ? 0 : 1);
+            if (!type) {
+              assert.ok(approvals[0].includes(name));
+              assert.ok(approvals[0].includes(base));
+            }
             assert.equal(JSON.parse(options.body).mime_type, mime);
             return body({ file_id: 'file_source', version: sourceVersion, upload_url: 'https://store.example/put' });
           case '/put':
@@ -206,8 +214,9 @@ test('translates all four input categories using the confirmed source version', 
         }
       });
       const tool = tools.get('cheso_translate_file');
-      const result = await tool.execute({ target_language: 'zh' }, {
-        agent: { session: attachedSession(file, bytes, type) }, signal: new AbortController().signal,
+      const result = await tool.execute({ target_language: 'zh', ...(type ? {} : { file }) }, {
+        agent: { session: type ? attachedSession(file, bytes, type) : { deriveMessages: () => [] } },
+        signal: new AbortController().signal,
       });
       assert.equal(result.job_id, 'tlj_demo');
       assert.equal(result.name, name);

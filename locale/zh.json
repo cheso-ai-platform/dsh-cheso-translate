@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Cheso 文件翻译",
-    "description": "使用 Cheso 翻译 PDF、图片、Markdown 和 HTML 文件，支持在线预览和下载",
+    "description": "Cheso 文件翻译工具，支持论文翻译、pdf翻译、图片翻译 和 HTML、Markdown 等文件翻译和对照预览",
     "detail": "README.zh.md"
   },
   "messages": {
