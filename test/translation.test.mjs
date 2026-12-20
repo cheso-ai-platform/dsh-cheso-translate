@@ -95,7 +95,7 @@ test('registers the Translate client for browser and device login despite cached
             });
           case '/oauth/register': {
             const registration = JSON.parse(options.body);
-            assert.equal(registration.client_name, 'DeepSeek Harness Translate');
+            assert.equal(registration.client_name, 'DSH Cheso Translate');
             assert.deepEqual(registration.redirect_uris, [redirect]);
             registrations++;
             return Response.json({ client_id: 'translate-client' });

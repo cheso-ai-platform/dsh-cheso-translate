@@ -5,7 +5,7 @@ export const CHESO_CALLBACK_PATH = 'cheso-translate/oauth/callback';
 
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 const REFRESH_SKEW_MS = 60_000;
-const CLIENT_NAME = 'DeepSeek Harness Translate';
+const CLIENT_NAME = 'DSH Cheso Translate';
 const CLIENT_LOGO_URI = 'https://www.deepseek.com/favicon.ico';
 
 type GrantRecord = { kind: 'grant'; payload: unknown };
